@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
 # laravel\-rust\-openapi
 
-Ergonomic OpenAPI 3\.1 spec builder and zero\-build interactive Scalar API docs handler for Laravel for Rust, with light/dark/system theme toggle, localStorage API key \& Bearer token persistence, and CSP nonce support\.
+Ergonomic OpenAPI 3\.1 spec builder and zero\-build interactive Scalar API docs handler for Laravel for Rust\.
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
