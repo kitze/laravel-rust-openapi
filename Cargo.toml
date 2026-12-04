@@ -1,0 +1,23 @@
+[package]
+name = "laravel-rust-openapi"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-openapi"
+readme = "README.md"
+description = "Ergonomic OpenAPI 3.1 spec builder and zero-build interactive Scalar API docs handler for Laravel for Rust, with light/dark/system theme toggle, localStorage API key & Bearer token persistence, and CSP nonce support."
+keywords = ["laravel", "openapi", "scalar", "swagger", "docs"]
+categories = ["web-programming", "api-bindings"]
+
+[dependencies]
+laravel-rust = { version = "0.2.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+url = "2.5"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }
