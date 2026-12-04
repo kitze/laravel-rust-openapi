@@ -573,6 +573,23 @@ pub fn render_docs_html_with_options(options: &DocsRenderOptions) -> String {
         min-height: calc(100vh - 64px);
       }}
 
+      :root[data-theme="dark"] #scalar-app,
+      body.dark-mode #scalar-app {{
+        --scalar-background-1: #090d14;
+        --scalar-background-2: #0f1623;
+        --scalar-background-3: #162033;
+        --scalar-color-1: #e5edf7;
+        --scalar-color-2: #cbd5e1;
+        --scalar-color-3: #94a3b8;
+        --scalar-border-color: rgba(148, 163, 184, 0.18);
+        --scalar-sidebar-background-1: #090d14;
+        --scalar-sidebar-color-1: #e5edf7;
+        --scalar-sidebar-color-2: #94a3b8;
+        --scalar-sidebar-border-color: rgba(148, 163, 184, 0.18);
+        background: var(--docs-bg);
+        color: var(--docs-fg);
+      }}
+
       .docs-fallback {{
         max-width: 680px;
         margin: 48px auto;
@@ -629,9 +646,21 @@ pub fn render_docs_html_with_options(options: &DocsRenderOptions) -> String {
 
         const applyDocumentTheme = (theme) => {{
           const resolved = resolveTheme(theme);
+          const isDark = resolved === "dark";
           document.documentElement.dataset.theme = resolved;
-          document.documentElement.classList.toggle("dark-mode", resolved === "dark");
-          document.documentElement.classList.toggle("light-mode", resolved !== "dark");
+          document.documentElement.classList.toggle("dark", isDark);
+          document.documentElement.classList.toggle("dark-mode", isDark);
+          document.documentElement.classList.toggle("light-mode", !isDark);
+          if (document.body) {{
+            document.body.classList.toggle("dark-mode", isDark);
+            document.body.classList.toggle("light-mode", !isDark);
+          }}
+          const appEl = document.getElementById("scalar-app");
+          if (appEl) {{
+            appEl.classList.toggle("dark-mode", isDark);
+            appEl.classList.toggle("light-mode", !isDark);
+          }}
+          storage.set("colorMode", resolved);
           return resolved;
         }};
 
@@ -725,6 +754,8 @@ pub fn render_docs_html_with_options(options: &DocsRenderOptions) -> String {
             darkMode: resolvedTheme === "dark",
             forceDarkModeState: resolvedTheme,
             hideDarkModeToggle: true,
+            hideClientButton: true,
+            showDeveloperTools: "never",
             persistAuth: true,
             onBeforeRequest({{ request }}) {{
               const savedApiKey = (storage.get(keys.apiKey) || "").trim();
@@ -870,6 +901,8 @@ pub fn render_docs_html_with_options(options: &DocsRenderOptions) -> String {
             "#scalar-app",
             buildScalarConfig(resolvedTheme)
           );
+          applyDocumentTheme(getThemePreference());
+          requestAnimationFrame(() => applyDocumentTheme(getThemePreference()));
         }} else {{
           const container = document.getElementById("scalar-app");
           if (container) {{
