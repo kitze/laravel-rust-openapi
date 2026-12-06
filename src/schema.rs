@@ -148,33 +148,49 @@ pub fn map(value_schema: Value) -> Value {
 
 /// Makes an OpenAPI 3.1 schema nullable.
 ///
-/// - For typed schemas like `{"type": "string"}`, produces `{"type": ["string", "null"]}`.
-/// - For existing type arrays, appends `"null"` if not already present.
-/// - For `$ref` or combinator schemas without a `"type"` field, wraps them in
-///   `{"anyOf": [schema, {"type": "null"}]}`.
+/// - For simple typed schemas like `{"type": "string"}`, produces `{"type": ["string", "null"]}`.
+/// - For existing type arrays (without `enum`, `const`, or combinators), appends `"null"` if not
+///   already present.
+/// - For `$ref`, `enum`, `const`, or combinator schemas (where widening `"type"` alone would still
+///   reject `null` under JSON Schema 2020-12), wraps them in `{"anyOf": [schema, {"type": "null"}]}`
+///   idempotently.
 #[must_use]
 pub fn nullable(mut schema: Value) -> Value {
-    if let Value::Object(ref mut obj) = schema
-        && let Some(ty) = obj.get_mut("type")
-    {
-        match ty {
-            Value::String(existing) => {
-                if existing != "null" {
-                    let primary = existing.clone();
-                    *ty = Value::Array(vec![
-                        Value::String(primary),
-                        Value::String("null".to_owned()),
-                    ]);
+    if let Value::Object(ref mut obj) = schema {
+        if let Some(Value::Array(any_of)) = obj.get("anyOf")
+            && any_of.iter().any(|branch| {
+                branch
+                    .as_object()
+                    .is_some_and(|m| m.len() == 1 && m.get("type") == Some(&Value::String("null".to_owned())))
+            })
+        {
+            return schema;
+        }
+
+        let has_restricting_keyword = ["enum", "const", "$ref", "anyOf", "oneOf", "allOf", "not"]
+            .iter()
+            .any(|key| obj.contains_key(*key));
+
+        if !has_restricting_keyword && let Some(ty) = obj.get_mut("type") {
+            match ty {
+                Value::String(existing) => {
+                    if existing != "null" {
+                        let primary = existing.clone();
+                        *ty = Value::Array(vec![
+                            Value::String(primary),
+                            Value::String("null".to_owned()),
+                        ]);
+                    }
+                    return schema;
                 }
-                return schema;
-            }
-            Value::Array(items) => {
-                if !items.iter().any(|item| item.as_str() == Some("null")) {
-                    items.push(Value::String("null".to_owned()));
+                Value::Array(items) => {
+                    if !items.iter().any(|item| item.as_str() == Some("null")) {
+                        items.push(Value::String("null".to_owned()));
+                    }
+                    return schema;
                 }
-                return schema;
+                _ => {}
             }
-            _ => {}
         }
     }
 

@@ -5,6 +5,7 @@ use std::fmt;
 
 use serde::Serialize;
 use tracing::warn;
+use url::{Host, Url};
 
 use crate::config::{
     DEFAULT_API_KEY_HEADER, DEFAULT_SCALAR_CDN_URL, DEFAULT_SPEC_PATH, DEFAULT_SUBTITLE, DocsTheme,
@@ -307,8 +308,10 @@ pub fn render_docs_html<'a>(
     config: &OpenApiConfig,
     nonce: Option<&str>,
 ) -> String {
+    let source = source.into();
+    let allowed_origins = trusted_origins_for_source(source);
     let options = DocsRenderOptions::from_config(source, config).nonce(nonce);
-    render_docs_html_with_options(&options)
+    render_docs_html_with_allowed_origins(&options, &allowed_origins)
 }
 
 /// Validates config fields strictly before rendering the interactive Scalar API docs HTML page.
@@ -318,8 +321,13 @@ pub fn try_render_docs_html<'a>(
     app_name: Option<&str>,
     nonce: Option<&str>,
 ) -> Result<String, OpenApiError> {
+    let source = source.into();
+    let allowed_origins = trusted_origins_for_source(source);
     let options = DocsRenderOptions::try_from_config(source, config, app_name, nonce)?;
-    Ok(render_docs_html_with_options(&options))
+    Ok(render_docs_html_with_allowed_origins(
+        &options,
+        &allowed_origins,
+    ))
 }
 
 #[derive(Serialize)]
@@ -330,11 +338,19 @@ struct EmbeddedClientConfig<'a> {
     default_theme: &'static str,
     api_key_header: &'a str,
     storage_prefix: &'a str,
+    allowed_origins: &'a [String],
 }
 
 /// Renders a complete, zero-build, CSP-friendly HTML document hosting Scalar API Reference.
 #[must_use]
 pub fn render_docs_html_with_options(options: &DocsRenderOptions) -> String {
+    render_docs_html_with_allowed_origins(options, &[])
+}
+
+pub(crate) fn render_docs_html_with_allowed_origins(
+    options: &DocsRenderOptions,
+    extra_allowed_origins: &[String],
+) -> String {
     let safe_scalar_url = validate_scalar_script_url(&options.scalar_cdn_url).unwrap_or_else(|_| {
         warn!(
             "Unsafe scalar_cdn_url supplied to render_docs_html_with_options; falling back to default."
@@ -346,6 +362,22 @@ pub fn render_docs_html_with_options(options: &DocsRenderOptions) -> String {
     let safe_api_key_header = validate_header_name(&options.api_key_header)
         .unwrap_or_else(|_| DEFAULT_API_KEY_HEADER.to_owned());
     let safe_storage_prefix = sanitize_storage_prefix(&options.storage_prefix);
+
+    let mut allowed_origins: Vec<String> = Vec::new();
+    for origin in extra_allowed_origins {
+        if let Some(normalized) = normalize_trusted_origin(origin)
+            && !allowed_origins.contains(&normalized)
+        {
+            allowed_origins.push(normalized);
+        }
+    }
+    if let Some(spec) = options.inline_spec.as_ref() {
+        for origin in extract_trusted_server_origins(spec) {
+            if !allowed_origins.contains(&origin) {
+                allowed_origins.push(origin);
+            }
+        }
+    }
 
     let title = if options.title.trim().is_empty() {
         "API Reference"
@@ -371,9 +403,10 @@ pub fn render_docs_html_with_options(options: &DocsRenderOptions) -> String {
         default_theme: options.default_theme.as_str(),
         api_key_header: &safe_api_key_header,
         storage_prefix: &safe_storage_prefix,
+        allowed_origins: &allowed_origins,
     };
     let embedded_config_json = safe_json_for_script(&client_config).unwrap_or_else(|_| {
-        r#"{"specUrl":"/api/openapi.json","inlineSpec":null,"defaultTheme":"system","apiKeyHeader":"x-api-key","storagePrefix":"laravel-openapi"}"#.to_owned()
+        r#"{"specUrl":"/api/openapi.json","inlineSpec":null,"defaultTheme":"system","apiKeyHeader":"x-api-key","storagePrefix":"laravel-openapi","allowedOrigins":[]}"#.to_owned()
     });
 
     let subtitle_markup = if subtitle.is_empty() {
@@ -750,22 +783,37 @@ pub fn render_docs_html_with_options(options: &DocsRenderOptions) -> String {
           /^bearer\s+/i.test(token) ? token : "Bearer " + token;
 
         const buildScalarConfig = (resolvedTheme) => {{
+          const allowedOrigins = new Set([
+            window.location.origin,
+            ...(Array.isArray(config.allowedOrigins) ? config.allowedOrigins : []),
+          ]);
           const scalarConfig = {{
             darkMode: resolvedTheme === "dark",
             forceDarkModeState: resolvedTheme,
             hideDarkModeToggle: true,
             hideClientButton: true,
             showDeveloperTools: "never",
+            proxyUrl: "",
             persistAuth: true,
             onBeforeRequest({{ request }}) {{
               const savedApiKey = (storage.get(keys.apiKey) || "").trim();
               const savedBearer = (storage.get(keys.bearerToken) || "").trim();
               if (request && request.headers) {{
-                if (savedApiKey && !request.headers.get(config.apiKeyHeader)) {{
-                  request.headers.set(config.apiKeyHeader, savedApiKey);
+                let targetOrigin = null;
+                try {{
+                  if (typeof request.url === "string" && request.url.length > 0) {{
+                    targetOrigin = new URL(request.url, window.location.href).origin;
+                  }}
+                }} catch {{
+                  targetOrigin = null;
                 }}
-                if (savedBearer && !request.headers.get("authorization")) {{
-                  request.headers.set("authorization", formatBearer(savedBearer));
+                if (targetOrigin && allowedOrigins.has(targetOrigin)) {{
+                  if (savedApiKey && !request.headers.get(config.apiKeyHeader)) {{
+                    request.headers.set(config.apiKeyHeader, savedApiKey);
+                  }}
+                  if (savedBearer && !request.headers.get("authorization")) {{
+                    request.headers.set("authorization", formatBearer(savedBearer));
+                  }}
                 }}
               }}
               return {{ request }};
@@ -974,4 +1022,49 @@ fn normalize_nonce(nonce: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.bytes().any(|b| b.is_ascii_control()))
         .map(ToOwned::to_owned)
+}
+
+pub(crate) fn trusted_origins_for_source(source: DocsSource<'_>) -> Vec<String> {
+    match source {
+        DocsSource::Spec(spec) => extract_trusted_server_origins(spec),
+        DocsSource::Title(_) => Vec::new(),
+    }
+}
+
+fn extract_trusted_server_origins(spec: &OpenApiSpec) -> Vec<String> {
+    let mut origins = Vec::new();
+    for server in &spec.servers {
+        if let Some(origin) = normalize_trusted_origin(&server.url)
+            && !origins.contains(&origin)
+        {
+            origins.push(origin);
+        }
+    }
+    origins
+}
+
+fn normalize_trusted_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let allowed_scheme = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host() {
+            Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    };
+    if !allowed_scheme {
+        return None;
+    }
+    let origin = parsed.origin().ascii_serialization();
+    (origin != "null").then_some(origin)
 }

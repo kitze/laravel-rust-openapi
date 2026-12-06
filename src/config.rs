@@ -213,7 +213,7 @@ pub(crate) fn validate_route_path(raw: &str, env_name: &str) -> Result<String, O
         })
     {
         return Err(OpenApiError::InvalidConfig(format!(
-            "Invalid {env_name} '{trimmed}'; must be a clean root-relative path like '/api/docs'."
+            "Invalid {env_name}; must be a clean root-relative path like '/api/docs'."
         )));
     }
     Ok(trimmed.to_owned())
@@ -240,15 +240,16 @@ pub(crate) fn validate_scalar_script_url(raw: &str) -> Result<String, OpenApiErr
     // but reject protocol-relative URLs ("//evil.example/scalar.js") and path traversal.
     if trimmed.starts_with('/') {
         if trimmed.starts_with("//") || trimmed.len() < 2 || trimmed.contains("..") {
-            return Err(OpenApiError::InvalidConfig(format!(
-                "Invalid relative OPENAPI_SCALAR_CDN_URL '{trimmed}'; must be a clean root-relative path like '/vendor/scalar.js'."
-            )));
+            return Err(OpenApiError::InvalidConfig(
+                "Invalid relative OPENAPI_SCALAR_CDN_URL; must be a clean root-relative path like '/vendor/scalar.js'."
+                    .to_owned(),
+            ));
         }
         return Ok(trimmed.to_owned());
     }
 
     let parsed = Url::parse(trimmed).map_err(|err| {
-        OpenApiError::InvalidConfig(format!("Invalid OPENAPI_SCALAR_CDN_URL '{trimmed}': {err}"))
+        OpenApiError::InvalidConfig(format!("Invalid OPENAPI_SCALAR_CDN_URL: {err}"))
     })?;
 
     if parsed.scheme() != "https" {
@@ -279,9 +280,9 @@ pub(crate) fn validate_header_name(raw: &str) -> Result<String, OpenApiError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
-        return Err(OpenApiError::InvalidConfig(format!(
-            "Invalid OPENAPI_API_KEY_HEADER '{trimmed}'; must be a non-empty HTTP header token."
-        )));
+        return Err(OpenApiError::InvalidConfig(
+            "Invalid OPENAPI_API_KEY_HEADER; must be a non-empty HTTP header token.".to_owned(),
+        ));
     }
     Ok(trimmed.to_ascii_lowercase())
 }

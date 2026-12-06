@@ -834,3 +834,132 @@ fn fluent_http_methods_extra_schemas_and_title_resolution() {
     let dbg = format!("{reg:?}");
     assert!(dbg.contains("All Methods API"));
 }
+
+#[test]
+fn nullable_wraps_enum_const_and_combinators_in_any_of_idempotently() {
+    let nullable_enum = schema::nullable(schema::enum_strings(["active", "inactive"]));
+    assert_eq!(
+        nullable_enum,
+        json!({
+            "anyOf": [
+                { "type": "string", "enum": ["active", "inactive"] },
+                { "type": "null" }
+            ]
+        })
+    );
+    // Calling nullable twice on an enum does not double-nest anyOf.
+    assert_eq!(schema::nullable(nullable_enum.clone()), nullable_enum);
+
+    let nullable_const = schema::nullable(json!({ "type": "string", "const": "v1" }));
+    assert_eq!(
+        nullable_const,
+        json!({
+            "anyOf": [
+                { "type": "string", "const": "v1" },
+                { "type": "null" }
+            ]
+        })
+    );
+
+    // Simple typed schemas preserve the compact OpenAPI 3.1 type array form.
+    assert_eq!(
+        schema::nullable(schema::string()),
+        json!({ "type": ["string", "null"] })
+    );
+}
+
+#[test]
+fn credential_injection_disables_scalar_proxy_and_restricts_origins() {
+    let spec = OpenApiSpec::builder("Origin Scoped API", "1.0.0")
+        .server(Server::new("https://api.example.com/v1"))
+        .server(Server::new("http://localhost:8000"))
+        .server(Server::new("http://insecure.example.com"))
+        .server(Server::new("https://user:pass@cred.example.com"))
+        .server(Server::new("/api/v1"))
+        .build();
+
+    let cfg = OpenApiConfig::new();
+    let html = render_docs_html(&spec, &cfg, None);
+
+    assert!(html.contains(r#"proxyUrl: """#));
+    assert!(html.contains("allowedOrigins.has(targetOrigin)"));
+    assert!(html.contains(r#""allowedOrigins":["https://api.example.com","http://localhost:8000"]"#));
+    assert!(!html.contains("insecure.example.com"));
+    assert!(!html.contains("cred.example.com"));
+
+    // Title-only rendering emits no extra cross-origin allowlist entries (same-origin only).
+    let title_html = render_docs_html("Same Origin Only", &cfg, None);
+    assert!(title_html.contains(r#""allowedOrigins":[]"#));
+}
+
+#[test]
+fn validation_errors_never_echo_raw_url_secrets() {
+    let mut cfg = OpenApiConfig::new();
+    cfg.scalar_cdn_url =
+        "https://user:supersecret@cdn.example:badport/scalar.js?token=TOPSECRET".to_owned();
+    let err = cfg.validated_scalar_cdn_url().unwrap_err().to_string();
+    assert!(!err.contains("supersecret"));
+    assert!(!err.contains("TOPSECRET"));
+
+    cfg.scalar_cdn_url = "/../scalar.js?token=RELSECRET".to_owned();
+    let rel_err = cfg.validated_scalar_cdn_url().unwrap_err().to_string();
+    assert!(!rel_err.contains("RELSECRET"));
+}
+
+fn create_bad_secret_cdn_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(OpenApiServiceProvider::with_spec(sample_spec()));
+        })
+        .with_envs([
+            ("OPENAPI_ENABLED", "true"),
+            (
+                "OPENAPI_SCALAR_CDN_URL",
+                "https://user:supersecret@cdn.example:badport/scalar.js?token=TOPSECRET",
+            ),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_bad_secret_cdn_app)]
+async fn invalid_cdn_500_response_never_leaks_embedded_secrets(
+    app: Application,
+) -> laravel::Result<()> {
+    let resp = app.get("/api/docs").await;
+    resp.assert_server_error();
+    let body = resp.text();
+    assert!(!body.contains("supersecret"));
+    assert!(!body.contains("TOPSECRET"));
+    Ok(())
+}
+
+async fn custom_docs_override_handler() -> laravel::Result<Response> {
+    Ok(Response::new("custom-docs"))
+}
+
+fn create_disabled_with_custom_docs_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(OpenApiServiceProvider::with_spec(sample_spec()));
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/api/docs", custom_docs_override_handler);
+            });
+        })
+        .with_envs([("OPENAPI_ENABLED", "false")])
+        .create()
+}
+
+#[laravel::test(app = create_disabled_with_custom_docs_app)]
+async fn disabled_openapi_does_not_mount_routes_so_app_can_reuse_paths(
+    app: Application,
+) -> laravel::Result<()> {
+    let resp = app.get("/api/docs").await;
+    resp.assert_ok();
+    assert_eq!(resp.text(), "custom-docs");
+    app.get("/api/openapi.json").await.assert_not_found();
+    Ok(())
+}

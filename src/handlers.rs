@@ -3,9 +3,13 @@
 use laravel::config::Section;
 use laravel::container::Inject;
 use laravel::prelude::*;
+use tracing::error;
 
 use crate::config::OpenApiConfig;
-use crate::docs::{CspNonce, DocsRenderOptions, DocsSource, render_docs_html_with_options};
+use crate::docs::{
+    CspNonce, DocsRenderOptions, DocsSource, render_docs_html_with_allowed_origins,
+    trusted_origins_for_source,
+};
 use crate::registry::OpenApiRegistry;
 use crate::spec::OpenApiSpec;
 
@@ -15,7 +19,8 @@ use crate::spec::OpenApiSpec;
 /// one application (e.g., `/api/openapi.json` plus `/api/mobile/openapi.json`).
 pub fn spec_response(spec: &OpenApiSpec) -> laravel::Result<Response> {
     let body = serde_json::to_vec(spec).map_err(|err| {
-        laravel::abort_with(500, format!("Failed to serialize OpenAPI spec: {err}"))
+        error!(error = %err, "Failed to serialize OpenAPI spec");
+        laravel::abort_with(500, "Failed to serialize OpenAPI specification.")
     })?;
 
     Ok(Response::new(body)
@@ -36,18 +41,30 @@ pub fn docs_response<'a>(
     if !config.enabled {
         return Err(laravel::abort(404));
     }
-    let options = DocsRenderOptions::try_from_config(source, config, None, nonce)
-        .map_err(|err| laravel::abort_with(500, err.to_string()))?;
-    docs_response_with_options(&options)
+    let source = source.into();
+    let allowed_origins = trusted_origins_for_source(source);
+    let options = DocsRenderOptions::try_from_config(source, config, None, nonce).map_err(|err| {
+        error!(error = %err, "Invalid OpenAPI docs configuration");
+        laravel::abort_with(500, "OpenAPI docs configuration is invalid.")
+    })?;
+    docs_response_with_options_and_origins(&options, &allowed_origins)
 }
 
 /// Builds a `200 OK` HTML HTTP response directly from [`DocsRenderOptions`].
 pub fn docs_response_with_options(options: &DocsRenderOptions) -> laravel::Result<Response> {
-    options
-        .validate()
-        .map_err(|err| laravel::abort_with(500, err.to_string()))?;
+    docs_response_with_options_and_origins(options, &[])
+}
 
-    let html = render_docs_html_with_options(options);
+fn docs_response_with_options_and_origins(
+    options: &DocsRenderOptions,
+    extra_allowed_origins: &[String],
+) -> laravel::Result<Response> {
+    options.validate().map_err(|err| {
+        error!(error = %err, "Invalid OpenAPI docs render options");
+        laravel::abort_with(500, "OpenAPI docs configuration is invalid.")
+    })?;
+
+    let html = render_docs_html_with_allowed_origins(options, extra_allowed_origins);
     Ok(Response::new(html)
         .with_header("content-type", "text/html; charset=utf-8")
         .with_header("x-content-type-options", "nosniff")
@@ -81,12 +98,16 @@ pub async fn docs(
     }
     let nonce = request.extension::<CspNonce>().map(CspNonce::as_str);
     let current_spec = registry.spec();
+    let allowed_origins = trusted_origins_for_source(DocsSource::Spec(&current_spec));
     let options = DocsRenderOptions::try_from_config(
         &current_spec,
         &config,
         Some(app_config.name.as_str()),
         nonce,
     )
-    .map_err(|err| laravel::abort_with(500, err.to_string()))?;
-    docs_response_with_options(&options)
+    .map_err(|err| {
+        error!(error = %err, "Invalid OpenAPI docs configuration");
+        laravel::abort_with(500, "OpenAPI docs configuration is invalid.")
+    })?;
+    docs_response_with_options_and_origins(&options, &allowed_origins)
 }

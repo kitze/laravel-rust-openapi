@@ -112,6 +112,10 @@ impl ServiceProvider for OpenApiServiceProvider {
             async move { Ok(registry) }
         });
 
+        if !cfg.enabled {
+            return;
+        }
+
         let spec_path = match cfg.normalized_spec_path() {
             Ok(path) => path,
             Err(err) => {
