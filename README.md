@@ -201,7 +201,7 @@ Ergonomic OpenAPI 3\.1 spec builder and zero\-build interactive Scalar API docs 
 
 # laravel-rust-openapi
 
-Ergonomic **OpenAPI 3.1** specification builder and zero-build interactive **Scalar API Reference** docs handler for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Ergonomic **OpenAPI 3.1** specification builder and zero-build interactive **Scalar API Reference** docs handler for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
