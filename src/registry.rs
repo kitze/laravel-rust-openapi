@@ -1,7 +1,7 @@
 //! Thread-safe runtime registry for sharing and updating an [`OpenApiSpec`].
 
 use std::fmt;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::spec::OpenApiSpec;
 
@@ -12,7 +12,9 @@ use crate::spec::OpenApiSpec;
 /// routes and schemas dynamically via [`Self::set_spec`] / [`Self::mutate`].
 #[derive(Clone)]
 pub struct OpenApiRegistry {
-    spec: Arc<RwLock<OpenApiSpec>>,
+    spec: Arc<RwLock<Arc<OpenApiSpec>>>,
+    write_gate: Arc<Mutex<()>>,
+    mounted_spec_path: Arc<RwLock<Option<String>>>,
 }
 
 impl Default for OpenApiRegistry {
@@ -23,14 +25,23 @@ impl Default for OpenApiRegistry {
 
 impl fmt::Debug for OpenApiRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let guard = self.spec.read().unwrap_or_else(PoisonError::into_inner);
-        f.debug_struct("OpenApiRegistry")
-            .field("title", &guard.info.title)
-            .field("version", &guard.info.version)
-            .field("paths", &guard.paths.len())
-            .field("schemas", &guard.components.schemas.len())
-            .field("security_schemes", &guard.components.security_schemes.len())
-            .finish()
+        match self.spec.try_read() {
+            Ok(guard) => {
+                let spec = Arc::clone(&guard);
+                drop(guard);
+                f.debug_struct("OpenApiRegistry")
+                    .field("title", &spec.info.title)
+                    .field("version", &spec.info.version)
+                    .field("paths", &spec.paths.len())
+                    .field("schemas", &spec.components.schemas.len())
+                    .field("security_schemes", &spec.components.security_schemes.len())
+                    .finish()
+            }
+            Err(_) => f
+                .debug_struct("OpenApiRegistry")
+                .field("state", &"<locked>")
+                .finish(),
+        }
     }
 }
 
@@ -39,7 +50,9 @@ impl OpenApiRegistry {
     #[must_use]
     pub fn new(spec: OpenApiSpec) -> Self {
         Self {
-            spec: Arc::new(RwLock::new(spec)),
+            spec: Arc::new(RwLock::new(Arc::new(spec))),
+            write_gate: Arc::new(Mutex::new(())),
+            mounted_spec_path: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -49,36 +62,72 @@ impl OpenApiRegistry {
         Self::new(OpenApiSpec::new(title, version))
     }
 
+    /// Returns a cheap `Arc` handle to the current immutable [`OpenApiSpec`] snapshot without
+    /// holding any lock after returning.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<OpenApiSpec> {
+        let guard = self.spec.read().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&guard)
+    }
+
     /// Returns a cloned snapshot of the current [`OpenApiSpec`].
     #[must_use]
     pub fn spec(&self) -> OpenApiSpec {
-        self.spec
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        (*self.snapshot()).clone()
     }
 
     /// Replaces the registered [`OpenApiSpec`].
     pub fn set_spec(&self, spec: OpenApiSpec) {
+        let _write = self
+            .write_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut guard = self.spec.write().unwrap_or_else(PoisonError::into_inner);
-        *guard = spec;
+        *guard = Arc::new(spec);
     }
 
-    /// Mutates the registered [`OpenApiSpec`] in place while holding a write lock.
+    /// Mutates a working copy of the registered [`OpenApiSpec`] and commits it atomically only if
+    /// `f` returns without panicking.
+    ///
+    /// No read lock is held while `f` executes, so reentrant calls to [`Self::read`],
+    /// [`Self::spec`], [`Self::snapshot`], or [`fmt::Debug`] inside `f` will not deadlock.
     pub fn mutate<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut OpenApiSpec) -> R,
     {
+        let _write = self
+            .write_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut candidate = self.spec();
+        let result = f(&mut candidate);
         let mut guard = self.spec.write().unwrap_or_else(PoisonError::into_inner);
-        f(&mut guard)
+        *guard = Arc::new(candidate);
+        result
     }
 
-    /// Reads the registered [`OpenApiSpec`] by reference without cloning.
+    /// Reads a snapshot of the registered [`OpenApiSpec`] without holding any lock during `f`.
     pub fn read<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&OpenApiSpec) -> R,
     {
-        let guard = self.spec.read().unwrap_or_else(PoisonError::into_inner);
-        f(&guard)
+        let snapshot = self.snapshot();
+        f(&snapshot)
+    }
+
+    pub(crate) fn set_mounted_spec_path(&self, path: String) {
+        let mut guard = self
+            .mounted_spec_path
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(path);
+    }
+
+    pub(crate) fn mounted_spec_path(&self) -> Option<String> {
+        let guard = self
+            .mounted_spec_path
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.clone()
     }
 }

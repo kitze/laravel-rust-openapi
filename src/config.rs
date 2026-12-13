@@ -132,8 +132,13 @@ impl OpenApiConfig {
     /// Validates all security-sensitive fields (`docs_path`, `spec_path`, `scalar_cdn_url`,
     /// `api_key_header`).
     pub fn validate(&self) -> Result<(), OpenApiError> {
-        self.normalized_docs_path()?;
-        self.normalized_spec_path()?;
+        let docs_path = self.normalized_docs_path()?;
+        let spec_path = self.normalized_spec_path()?;
+        if docs_path == spec_path {
+            return Err(OpenApiError::InvalidConfig(
+                "OPENAPI_DOCS_PATH and OPENAPI_SPEC_PATH must be distinct.".to_owned(),
+            ));
+        }
         self.validated_scalar_cdn_url()?;
         self.validated_api_key_header()?;
         Ok(())

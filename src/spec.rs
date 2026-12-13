@@ -1,11 +1,18 @@
 //! Ergonomic OpenAPI 3.1.0 document model, fluent builder, and validation helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::OpenApiError;
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
 
 /// The OpenAPI specification version emitted by [`OpenApiSpec`].
 pub const OPENAPI_VERSION: &str = "3.1.0";
@@ -276,8 +283,7 @@ impl OpenApiSpec {
     /// - every component schema name and security scheme name is non-empty
     /// - every `apiKey` / `http` / `openIdConnect` security scheme has valid required fields
     pub fn validate(&self) -> Result<(), OpenApiError> {
-        let openapi = self.openapi.trim();
-        if !openapi.starts_with("3.1.") {
+        if !is_valid_openapi_3_1_version(&self.openapi) {
             return Err(OpenApiError::InvalidVersion {
                 version: self.openapi.clone(),
             });
@@ -291,13 +297,29 @@ impl OpenApiSpec {
             return Err(OpenApiError::EmptyVersion);
         }
 
+        if let Some(license) = &self.info.license {
+            if license.name.trim().is_empty() {
+                return Err(OpenApiError::InvalidLicense {
+                    reason: "license.name must not be empty.".to_owned(),
+                });
+            }
+            if license.identifier.is_some() && license.url.is_some() {
+                return Err(OpenApiError::InvalidLicense {
+                    reason: "license.identifier and license.url are mutually exclusive in OpenAPI 3.1."
+                        .to_owned(),
+                });
+            }
+        }
+
         for server in &self.servers {
             if server.url.trim().is_empty() {
                 return Err(OpenApiError::EmptyServerUrl);
             }
         }
 
-        for path in self.paths.keys() {
+        let mut seen_operation_ids: BTreeSet<&str> = BTreeSet::new();
+
+        for (path, path_item) in &self.paths {
             if !path.starts_with('/')
                 || path
                     .bytes()
@@ -305,17 +327,101 @@ impl OpenApiSpec {
             {
                 return Err(OpenApiError::InvalidPath { path: path.clone() });
             }
+
+            let template_params = extract_path_template_params(path)?;
+            validate_parameter_list(path, "path", &path_item.parameters, &template_params)?;
+
+            let path_level_path_params: BTreeSet<&str> = path_item
+                .parameters
+                .iter()
+                .filter(|p| p.location == ParameterLocation::Path)
+                .map(|p| p.name.as_str())
+                .collect();
+
+            for (method, op) in path_item.populated_operations() {
+                let method_name = method.as_str();
+
+                if op.responses.is_empty() {
+                    return Err(OpenApiError::InvalidOperation {
+                        path: path.clone(),
+                        method: method_name.to_owned(),
+                        reason: "responses must contain at least one response entry.".to_owned(),
+                    });
+                }
+
+                for status_key in op.responses.keys() {
+                    if !is_valid_response_status_key(status_key) {
+                        return Err(OpenApiError::InvalidOperation {
+                            path: path.clone(),
+                            method: method_name.to_owned(),
+                            reason: format!(
+                                "invalid response status key '{status_key}'; expected 'default', 100-599, or 1XX-5XX."
+                            ),
+                        });
+                    }
+                }
+
+                if let Some(op_id) = op.operation_id.as_deref() {
+                    if op_id.trim().is_empty() {
+                        return Err(OpenApiError::InvalidOperation {
+                            path: path.clone(),
+                            method: method_name.to_owned(),
+                            reason: "operationId must not be empty.".to_owned(),
+                        });
+                    }
+                    if !seen_operation_ids.insert(op_id) {
+                        return Err(OpenApiError::DuplicateOperationId {
+                            operation_id: op_id.to_owned(),
+                            path: path.clone(),
+                            method: method_name.to_owned(),
+                        });
+                    }
+                }
+
+                validate_parameter_list(path, method_name, &op.parameters, &template_params)?;
+
+                let mut effective_path_params = path_level_path_params.clone();
+                for param in &op.parameters {
+                    if param.location == ParameterLocation::Path {
+                        effective_path_params.insert(param.name.as_str());
+                    }
+                }
+
+                for tmpl_name in &template_params {
+                    if !effective_path_params.contains(tmpl_name.as_str()) {
+                        return Err(OpenApiError::InvalidOperation {
+                            path: path.clone(),
+                            method: method_name.to_owned(),
+                            reason: format!(
+                                "missing required path parameter '{tmpl_name}' declared in path template."
+                            ),
+                        });
+                    }
+                }
+            }
         }
 
         for name in self.components.schemas.keys() {
             if name.trim().is_empty() {
                 return Err(OpenApiError::EmptySchemaName);
             }
+            if !valid_component_name(name) {
+                return Err(OpenApiError::InvalidComponentName {
+                    kind: "schema",
+                    name: name.clone(),
+                });
+            }
         }
 
         for (name, scheme) in &self.components.security_schemes {
             if name.trim().is_empty() {
                 return Err(OpenApiError::EmptySecuritySchemeName);
+            }
+            if !valid_component_name(name) {
+                return Err(OpenApiError::InvalidComponentName {
+                    kind: "security scheme",
+                    name: name.clone(),
+                });
             }
             match scheme {
                 SecurityScheme::Http { scheme, .. } if scheme.trim().is_empty() => {
@@ -646,17 +752,19 @@ impl License {
         Self::new("MIT").identifier("MIT")
     }
 
-    /// Sets the SPDX license identifier.
+    /// Sets the SPDX license identifier (clears any mutually exclusive `url`).
     #[must_use]
     pub fn identifier(mut self, identifier: impl Into<String>) -> Self {
         self.identifier = Some(identifier.into());
+        self.url = None;
         self
     }
 
-    /// Sets the license URL.
+    /// Sets the license URL (clears any mutually exclusive `identifier`).
     #[must_use]
     pub fn url(mut self, url: impl Into<String>) -> Self {
         self.url = Some(url.into());
+        self.identifier = None;
         self
     }
 }
@@ -902,7 +1010,43 @@ impl PathItem {
         if other.options.is_some() {
             self.options = other.options;
         }
-        self.parameters.extend(other.parameters);
+        for param in other.parameters {
+            if let Some(existing) = self
+                .parameters
+                .iter_mut()
+                .find(|p| p.name == param.name && p.location == param.location)
+            {
+                *existing = param;
+            } else {
+                self.parameters.push(param);
+            }
+        }
+    }
+
+    fn populated_operations(&self) -> Vec<(HttpMethod, &Operation)> {
+        let mut ops = Vec::new();
+        if let Some(op) = &self.get {
+            ops.push((HttpMethod::Get, op));
+        }
+        if let Some(op) = &self.post {
+            ops.push((HttpMethod::Post, op));
+        }
+        if let Some(op) = &self.put {
+            ops.push((HttpMethod::Put, op));
+        }
+        if let Some(op) = &self.patch {
+            ops.push((HttpMethod::Patch, op));
+        }
+        if let Some(op) = &self.delete {
+            ops.push((HttpMethod::Delete, op));
+        }
+        if let Some(op) = &self.head {
+            ops.push((HttpMethod::Head, op));
+        }
+        if let Some(op) = &self.options {
+            ops.push((HttpMethod::Options, op));
+        }
+        ops
     }
 }
 
@@ -1063,7 +1207,7 @@ impl Operation {
 }
 
 /// Location of an OpenAPI [`Parameter`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ParameterLocation {
     Path,
@@ -1092,7 +1236,11 @@ pub struct Parameter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Value>,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub example: Option<Value>,
 }
 
@@ -1242,7 +1390,11 @@ pub struct MediaType {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Value>,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub example: Option<Value>,
 
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1528,4 +1680,118 @@ impl SecurityScheme {
         }
         self
     }
+}
+
+fn is_valid_openapi_3_1_version(version: &str) -> bool {
+    if version != version.trim() {
+        return false;
+    }
+    let Some(patch) = version.strip_prefix("3.1.") else {
+        return false;
+    };
+    !patch.is_empty()
+        && patch.bytes().all(|b| b.is_ascii_digit())
+        && (patch.len() == 1 || !patch.starts_with('0'))
+}
+
+fn valid_component_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_response_status_key(key: &str) -> bool {
+    if key == "default" {
+        return true;
+    }
+    let bytes = key.as_bytes();
+    if bytes.len() != 3 {
+        return false;
+    }
+    if matches!(bytes[0], b'1'..=b'5') && bytes[1] == b'X' && bytes[2] == b'X' {
+        return true;
+    }
+    matches!(bytes[0], b'1'..=b'5')
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+}
+
+fn extract_path_template_params(path: &str) -> Result<BTreeSet<String>, OpenApiError> {
+    let mut params = BTreeSet::new();
+    let mut chars = path.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if ch == '}' {
+            return Err(OpenApiError::InvalidPath {
+                path: path.to_owned(),
+            });
+        }
+        if ch == '{' {
+            let mut name = String::new();
+            let mut closed = false;
+            for (_, inner) in chars.by_ref() {
+                if inner == '{' {
+                    return Err(OpenApiError::InvalidPath {
+                        path: path.to_owned(),
+                    });
+                }
+                if inner == '}' {
+                    closed = true;
+                    break;
+                }
+                name.push(inner);
+            }
+            if !closed || name.is_empty() || !params.insert(name) {
+                return Err(OpenApiError::InvalidPath {
+                    path: path.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(params)
+}
+
+fn validate_parameter_list(
+    path: &str,
+    method: &str,
+    params: &[Parameter],
+    template_params: &BTreeSet<String>,
+) -> Result<(), OpenApiError> {
+    let mut seen: BTreeSet<(&str, ParameterLocation)> = BTreeSet::new();
+    for param in params {
+        if param.name.trim().is_empty() {
+            return Err(OpenApiError::InvalidOperation {
+                path: path.to_owned(),
+                method: method.to_owned(),
+                reason: "parameter name must not be empty.".to_owned(),
+            });
+        }
+        if !seen.insert((param.name.as_str(), param.location)) {
+            return Err(OpenApiError::InvalidOperation {
+                path: path.to_owned(),
+                method: method.to_owned(),
+                reason: format!("duplicate parameter '{}' in {:?}.", param.name, param.location),
+            });
+        }
+        if param.location == ParameterLocation::Path {
+            if !param.required {
+                return Err(OpenApiError::InvalidOperation {
+                    path: path.to_owned(),
+                    method: method.to_owned(),
+                    reason: format!("path parameter '{}' must have required=true.", param.name),
+                });
+            }
+            if !template_params.contains(&param.name) {
+                return Err(OpenApiError::InvalidOperation {
+                    path: path.to_owned(),
+                    method: method.to_owned(),
+                    reason: format!(
+                        "path parameter '{}' is not present in path template '{path}'.",
+                        param.name
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }

@@ -761,17 +761,17 @@ fn fluent_http_methods_extra_schemas_and_title_resolution() {
             "/items",
             Operation::new().response(201, ResponseSpec::new("created")),
         )
-        .put(
+        .path(
             "/items/{id}",
-            Operation::new().parameter(Parameter::cookie("sid", schema::string(), false)),
-        )
-        .patch(
-            "/items/{id}",
-            Operation::new().response("200", ResponseSpec::new("patched")),
-        )
-        .delete(
-            "/items/{id}",
-            Operation::new().response(204, ResponseSpec::new("deleted")),
+            PathItem::new()
+                .parameter(Parameter::path("id", schema::string()))
+                .put(
+                    Operation::new()
+                        .parameter(Parameter::cookie("sid", schema::string(), false))
+                        .response(200, ResponseSpec::new("updated")),
+                )
+                .patch(Operation::new().response("200", ResponseSpec::new("patched")))
+                .delete(Operation::new().response(204, ResponseSpec::new("deleted"))),
         )
         .head(
             "/items",
@@ -962,4 +962,332 @@ async fn disabled_openapi_does_not_mount_routes_so_app_can_reuse_paths(
     assert_eq!(resp.text(), "custom-docs");
     app.get("/api/openapi.json").await.assert_not_found();
     Ok(())
+}
+
+fn create_invalid_spec_path_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(OpenApiServiceProvider::with_spec(sample_spec()));
+        })
+        .with_envs([
+            ("OPENAPI_ENABLED", "true"),
+            ("OPENAPI_SPEC_PATH", "invalid-no-leading-slash"),
+        ])
+        .create()
+}
+
+fn create_colliding_paths_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(OpenApiServiceProvider::with_spec(sample_spec()));
+        })
+        .with_envs([
+            ("OPENAPI_ENABLED", "true"),
+            ("OPENAPI_DOCS_PATH", "/reference/"),
+            ("OPENAPI_SPEC_PATH", "/reference"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_invalid_spec_path_app)]
+async fn invalid_spec_path_fallback_works_consistently_on_both_endpoints(
+    app: Application,
+) -> laravel::Result<()> {
+    let spec_resp = app.get("/api/openapi.json").await;
+    spec_resp.assert_ok();
+    let docs_resp = app.get("/api/docs").await;
+    docs_resp.assert_ok();
+    assert!(docs_resp.text().contains("/api/openapi.json"));
+    Ok(())
+}
+
+#[laravel::test(app = create_colliding_paths_app)]
+async fn colliding_docs_and_spec_paths_fall_back_to_distinct_defaults(
+    app: Application,
+) -> laravel::Result<()> {
+    app.get("/api/openapi.json").await.assert_ok();
+    let docs = app.get("/api/docs").await;
+    docs.assert_ok();
+    assert!(docs.text().contains("/api/openapi.json"));
+    Ok(())
+}
+
+#[test]
+fn registry_panic_safety_reentrant_reads_and_snapshot_isolation() {
+    let reg = OpenApiRegistry::new(OpenApiSpec::new("Original", "1.0.0"));
+
+    // Panicking mutation must leave the live spec completely untouched.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reg.mutate(|spec| {
+            spec.info.title = "Corrupted Partial".to_owned();
+            panic!("boom during mutation");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(reg.spec().info.title, "Original");
+
+    // Reentrant read, Debug, and nested reads inside mutate/read must never deadlock.
+    reg.mutate(|spec| {
+        let dbg = format!("{reg:?}");
+        assert!(dbg.contains("Original"));
+        let title_from_read = reg.read(|s| s.info.title.clone());
+        assert_eq!(title_from_read, "Original");
+        spec.info.title = "Updated".to_owned();
+    });
+    assert_eq!(reg.spec().info.title, "Updated");
+
+    // Calling set_spec inside read does not deadlock and keeps the earlier snapshot immutable.
+    reg.read(|snap| {
+        assert_eq!(snap.info.title, "Updated");
+        reg.set_spec(OpenApiSpec::new("Replaced", "2.0.0"));
+        assert_eq!(snap.info.title, "Updated");
+    });
+    assert_eq!(reg.spec().info.title, "Replaced");
+}
+
+#[test]
+fn config_rejects_identical_normalized_paths_and_subtitle_resolution_matches() {
+    let mut cfg = OpenApiConfig::new();
+    cfg.docs_path = "/reference/".to_owned();
+    cfg.spec_path = "/reference".to_owned();
+    assert!(cfg.validate().is_err());
+
+    let mut sub_cfg = OpenApiConfig::new();
+    for subtitle in ["", "   ", "Custom Sub"] {
+        sub_cfg.subtitle = subtitle.to_owned();
+        let permissive = DocsRenderOptions::from_config("API", &sub_cfg);
+        let strict = DocsRenderOptions::try_from_config("API", &sub_cfg, None, None).unwrap();
+        assert_eq!(permissive.subtitle, strict.subtitle);
+    }
+
+    // Storage fallback and try/catch fallback rendering exist in generated HTML.
+    let html = render_docs_html("Fallback Check", &OpenApiConfig::new(), None);
+    assert!(html.contains("setThemePreference"));
+    assert!(html.contains("memoryStore"));
+    assert!(html.contains("renderFallback"));
+    assert!(html.contains("container.replaceChildren()"));
+}
+
+#[test]
+fn schema_nullable_and_object_required_dedup_conform_to_json_schema_2020_12() {
+    // Sibling keyword with anyOf containing null must NOT be returned unchanged.
+    let sibling = json!({
+        "type": "string",
+        "anyOf": [{ "type": "string" }, { "type": "null" }]
+    });
+    assert_eq!(
+        schema::nullable(sibling.clone()),
+        json!({ "anyOf": [sibling, { "type": "null" }] })
+    );
+
+    // Conditional if/then/else schemas must be wrapped in anyOf instead of type widening.
+    let conditional = json!({
+        "type": "string",
+        "if": { "type": "null" },
+        "then": false
+    });
+    assert_eq!(
+        schema::nullable(conditional.clone()),
+        json!({ "anyOf": [conditional, { "type": "null" }] })
+    );
+
+    // Repeated required names are deduplicated preserving order.
+    let obj = schema::object(
+        [("id", schema::string()), ("name", schema::string())],
+        ["id", "name", "id"],
+    );
+    assert_eq!(obj["required"], json!(["id", "name"]));
+}
+
+#[test]
+fn spec_validation_enforces_openapi_3_1_rules_and_null_examples_roundtrip() {
+    use laravel_rust_openapi::MediaType;
+
+    // OpenAPI version grammar checks.
+    for valid_ver in ["3.1.0", "3.1.1", "3.1.12"] {
+        let mut s = OpenApiSpec::new("API", "1.0.0");
+        s.openapi = valid_ver.to_owned();
+        assert!(s.validate().is_ok(), "expected {valid_ver} to be valid");
+    }
+    for bad_ver in ["3.1.", "3.1.invalid", "3.1.0.1", " 3.1.0 ", "3.1.01", "3.0.3"] {
+        let mut s = OpenApiSpec::new("API", "1.0.0");
+        s.openapi = bad_ver.to_owned();
+        assert!(
+            matches!(s.validate(), Err(OpenApiError::InvalidVersion { .. })),
+            "expected {bad_ver} to fail"
+        );
+    }
+
+    // License mutually exclusive identifier vs url.
+    let lic_url = License::mit().url("https://opensource.org/licenses/MIT");
+    assert_eq!(lic_url.identifier, None);
+    assert_eq!(lic_url.url.as_deref(), Some("https://opensource.org/licenses/MIT"));
+    let lic_id = lic_url.identifier("MIT");
+    assert_eq!(lic_id.url, None);
+    assert_eq!(lic_id.identifier.as_deref(), Some("MIT"));
+
+    let manual_conflict = OpenApiSpec::new("API", "1.0.0").license(License {
+        name: "MIT".into(),
+        identifier: Some("MIT".into()),
+        url: Some("https://example.com/mit".into()),
+    });
+    assert!(matches!(
+        manual_conflict.validate(),
+        Err(OpenApiError::InvalidLicense { .. })
+    ));
+
+    // Empty responses rejected.
+    let no_resp = OpenApiSpec::builder("API", "1.0.0")
+        .get("/ping", Operation::new())
+        .build_validated();
+    assert!(matches!(no_resp, Err(OpenApiError::InvalidOperation { .. })));
+
+    // Response status keys validated.
+    for valid_status in ["200", "204", "404", "599", "100", "default", "2XX", "4XX", "5XX"] {
+        let ok = OpenApiSpec::builder("API", "1.0.0")
+            .get("/ping", Operation::new().response(valid_status, ResponseSpec::new("ok")))
+            .build_validated();
+        assert!(ok.is_ok(), "status {valid_status} should be valid");
+    }
+    for bad_status in ["0", "99", "600", "999", "success", "20X", "2xx", "6XX"] {
+        let err = OpenApiSpec::builder("API", "1.0.0")
+            .get("/ping", Operation::new().response(bad_status, ResponseSpec::new("bad")))
+            .build_validated();
+        assert!(
+            matches!(err, Err(OpenApiError::InvalidOperation { .. })),
+            "status {bad_status} should fail"
+        );
+    }
+
+    // Path template parameter checks (missing, extra, optional, inherited, empty path item).
+    let missing_param = OpenApiSpec::builder("API", "1.0.0")
+        .get("/users/{id}", Operation::new().response(200, ResponseSpec::new("ok")))
+        .build_validated();
+    assert!(matches!(missing_param, Err(OpenApiError::InvalidOperation { .. })));
+
+    let optional_path_param = OpenApiSpec::builder("API", "1.0.0")
+        .get(
+            "/users/{id}",
+            Operation::new()
+                .parameter(Parameter::path("id", schema::string()).required(false))
+                .response(200, ResponseSpec::new("ok")),
+        )
+        .build_validated();
+    assert!(matches!(optional_path_param, Err(OpenApiError::InvalidOperation { .. })));
+
+    let extra_path_param = OpenApiSpec::builder("API", "1.0.0")
+        .get(
+            "/users",
+            Operation::new()
+                .parameter(Parameter::path("id", schema::string()))
+                .response(200, ResponseSpec::new("ok")),
+        )
+        .build_validated();
+    assert!(matches!(extra_path_param, Err(OpenApiError::InvalidOperation { .. })));
+
+    // Empty PathItem on templated path is permitted by OpenAPI.
+    let empty_path_item = OpenApiSpec::builder("API", "1.0.0")
+        .path("/users/{id}", PathItem::new())
+        .build_validated();
+    assert!(empty_path_item.is_ok());
+
+    // Merging two PathItems with the same shared parameter deduplicates by (name, location).
+    let merged = OpenApiSpec::builder("API", "1.0.0")
+        .path(
+            "/users/{id}",
+            PathItem::new()
+                .parameter(Parameter::path("id", schema::string()).description("first"))
+                .get(Operation::new().response(200, ResponseSpec::new("ok"))),
+        )
+        .path(
+            "/users/{id}",
+            PathItem::new()
+                .parameter(Parameter::path("id", schema::string()).description("second"))
+                .delete(Operation::new().response(204, ResponseSpec::new("deleted"))),
+        )
+        .build_validated()
+        .expect("merged path item should validate");
+    let params = &merged.paths["/users/{id}"].parameters;
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].description.as_deref(), Some("second"));
+
+    // Duplicate operation parameters caught by validate().
+    let dup_op_params = OpenApiSpec::builder("API", "1.0.0")
+        .get(
+            "/search",
+            Operation::new()
+                .parameter(Parameter::query("q", schema::string(), false))
+                .parameter(Parameter::query("q", schema::string(), true))
+                .response(200, ResponseSpec::new("ok")),
+        )
+        .build_validated();
+    assert!(matches!(dup_op_params, Err(OpenApiError::InvalidOperation { .. })));
+
+    // Duplicate operationId caught across distinct paths.
+    let dup_op_id = OpenApiSpec::builder("API", "1.0.0")
+        .get(
+            "/a",
+            Operation::new()
+                .operation_id("sameId")
+                .response(200, ResponseSpec::new("ok")),
+        )
+        .get(
+            "/b",
+            Operation::new()
+                .operation_id("sameId")
+                .response(200, ResponseSpec::new("ok")),
+        )
+        .build_validated();
+    assert!(matches!(
+        dup_op_id,
+        Err(OpenApiError::DuplicateOperationId { ref operation_id, .. }) if operation_id == "sameId"
+    ));
+
+    // Component name validation.
+    assert!(
+        OpenApiSpec::builder("API", "1.0.0")
+            .schema("User.v1_DTO-2", schema::string())
+            .build_validated()
+            .is_ok()
+    );
+    for bad_name in ["User Name", "a/b", "User$1"] {
+        assert!(matches!(
+            OpenApiSpec::builder("API", "1.0.0")
+                .schema(bad_name, schema::string())
+                .build_validated(),
+            Err(OpenApiError::InvalidComponentName { kind: "schema", .. })
+        ));
+        assert!(matches!(
+            OpenApiSpec::builder("API", "1.0.0")
+                .security_scheme(bad_name, SecurityScheme::bearer(None))
+                .build_validated(),
+            Err(OpenApiError::InvalidComponentName {
+                kind: "security scheme",
+                ..
+            })
+        ));
+    }
+
+    // Explicit JSON null examples survive serialize-deserialize round-trip.
+    let p_null = Parameter::query("cursor", schema::nullable(schema::string()), false)
+        .example(Value::Null);
+    let p_json = serde_json::to_string(&p_null).unwrap();
+    assert!(p_json.contains(r#""example":null"#));
+    let p_back: Parameter = serde_json::from_str(&p_json).unwrap();
+    assert_eq!(p_back.example, Some(Value::Null));
+
+    let p_absent: Parameter =
+        serde_json::from_str(r#"{"name":"cursor","in":"query"}"#).unwrap();
+    assert_eq!(p_absent.example, None);
+
+    let m_null = MediaType::new(schema::nullable(schema::string())).example(Value::Null);
+    let m_json = serde_json::to_string(&m_null).unwrap();
+    assert!(m_json.contains(r#""example":null"#));
+    let m_back: MediaType = serde_json::from_str(&m_json).unwrap();
+    assert_eq!(m_back.example, Some(Value::Null));
+
+    let m_absent: MediaType = serde_json::from_str(r#"{}"#).unwrap();
+    assert_eq!(m_absent.example, None);
 }

@@ -107,29 +107,43 @@ impl ServiceProvider for OpenApiServiceProvider {
             OpenApiRegistry::empty(title, "1.0.0")
         };
 
-        app.singleton(move |_app| {
-            let registry = registry.clone();
-            async move { Ok(registry) }
-        });
-
         if !cfg.enabled {
+            app.singleton(move |_app| {
+                let registry = registry.clone();
+                async move { Ok(registry) }
+            });
             return;
         }
 
-        let spec_path = match cfg.normalized_spec_path() {
+        let mut spec_path = match cfg.normalized_spec_path() {
             Ok(path) => path,
             Err(err) => {
                 warn!("Invalid OPENAPI_SPEC_PATH ({err}); mounting at '{DEFAULT_SPEC_PATH}'.");
                 DEFAULT_SPEC_PATH.to_owned()
             }
         };
-        let docs_path = match cfg.normalized_docs_path() {
+        let mut docs_path = match cfg.normalized_docs_path() {
             Ok(path) => path,
             Err(err) => {
                 warn!("Invalid OPENAPI_DOCS_PATH ({err}); mounting at '{DEFAULT_DOCS_PATH}'.");
                 DEFAULT_DOCS_PATH.to_owned()
             }
         };
+
+        if docs_path == spec_path {
+            warn!(
+                "OPENAPI_DOCS_PATH and OPENAPI_SPEC_PATH resolve to the same path '{docs_path}'; falling back to distinct default paths."
+            );
+            spec_path = DEFAULT_SPEC_PATH.to_owned();
+            docs_path = DEFAULT_DOCS_PATH.to_owned();
+        }
+
+        registry.set_mounted_spec_path(spec_path.clone());
+
+        app.singleton(move |_app| {
+            let registry = registry.clone();
+            async move { Ok(registry) }
+        });
 
         app.routing().routes(move |route| {
             route.get(&spec_path, handlers::spec);

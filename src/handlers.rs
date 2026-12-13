@@ -97,11 +97,25 @@ pub async fn docs(
         return Err(laravel::abort(404));
     }
     let nonce = request.extension::<CspNonce>().map(CspNonce::as_str);
-    let current_spec = registry.spec();
+    let current_spec = registry.snapshot();
     let allowed_origins = trusted_origins_for_source(DocsSource::Spec(&current_spec));
+
+    let effective_config = match registry.mounted_spec_path() {
+        Some(mounted)
+            if config.normalized_spec_path().is_err()
+                || config.normalized_spec_path().ok().as_deref() != Some(mounted.as_str()) =>
+        {
+            let mut cloned = (*config).clone();
+            cloned.spec_path = mounted;
+            Some(cloned)
+        }
+        _ => None,
+    };
+    let active_config = effective_config.as_ref().unwrap_or(&config);
+
     let options = DocsRenderOptions::try_from_config(
-        &current_spec,
-        &config,
+        &*current_spec,
+        active_config,
         Some(app_config.name.as_str()),
         nonce,
     )

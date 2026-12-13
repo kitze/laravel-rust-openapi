@@ -167,14 +167,7 @@ impl DocsRenderOptions {
             }
         };
 
-        let subtitle = {
-            let trimmed = config.subtitle.trim();
-            if trimmed.is_empty() {
-                DEFAULT_SUBTITLE.to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        };
+        let subtitle = resolve_subtitle(config);
 
         Self {
             title: config.resolve_title(spec_title, None),
@@ -211,7 +204,7 @@ impl DocsRenderOptions {
 
         Ok(Self {
             title: config.resolve_title(spec_title, app_name),
-            subtitle: config.subtitle.trim().to_owned(),
+            subtitle: resolve_subtitle(config),
             spec_url,
             scalar_cdn_url,
             default_theme: config.normalized_default_theme(),
@@ -643,26 +636,38 @@ pub(crate) fn render_docs_html_with_allowed_origins(
         const VALID_THEMES = ["system", "light", "dark"];
         const systemThemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
+        const memoryStore = new Map();
+
         const storage = {{
           get(key) {{
             try {{
-              return window.localStorage.getItem(key);
-            }} catch {{
-              return null;
-            }}
+              const val = window.localStorage.getItem(key);
+              if (val !== null) {{
+                return val;
+              }}
+            }} catch {{}}
+            return memoryStore.has(key) ? memoryStore.get(key) : null;
           }},
           set(key, value) {{
+            if (value) {{
+              memoryStore.set(key, value);
+            }} else {{
+              memoryStore.delete(key);
+            }}
             try {{
               if (value) {{
                 window.localStorage.setItem(key, value);
               }} else {{
                 window.localStorage.removeItem(key);
               }}
-            }} catch {{}}
+              return true;
+            }} catch {{
+              return false;
+            }}
           }},
         }};
 
-        const getThemePreference = () => {{
+        const readInitialThemePreference = () => {{
           const stored = storage.get(STORAGE_KEYS.theme);
           if (stored && VALID_THEMES.includes(stored)) {{
             return stored;
@@ -670,6 +675,16 @@ pub(crate) fn render_docs_html_with_allowed_origins(
           return VALID_THEMES.includes(DOCS_CONFIG.defaultTheme)
             ? DOCS_CONFIG.defaultTheme
             : "system";
+        }};
+
+        let currentThemePreference = readInitialThemePreference();
+
+        const getThemePreference = () => currentThemePreference;
+
+        const setThemePreference = (theme) => {{
+          const normalized = VALID_THEMES.includes(theme) ? theme : "system";
+          currentThemePreference = normalized;
+          return storage.set(STORAGE_KEYS.theme, normalized);
         }};
 
         const resolveTheme = (theme) =>
@@ -706,6 +721,7 @@ pub(crate) fn render_docs_html_with_allowed_origins(
           storage,
           systemThemeQuery,
           getThemePreference,
+          setThemePreference,
           resolveTheme,
           applyDocumentTheme,
         }};
@@ -762,6 +778,7 @@ pub(crate) fn render_docs_html_with_allowed_origins(
           storage,
           systemThemeQuery,
           getThemePreference,
+          setThemePreference,
           resolveTheme,
           applyDocumentTheme,
         }} = runtime;
@@ -892,7 +909,7 @@ pub(crate) fn render_docs_html_with_allowed_origins(
           themeButton.addEventListener("click", () => {{
             const current = getThemePreference();
             const next = themes[(themes.indexOf(current) + 1) % themes.length];
-            storage.set(keys.theme, next);
+            setThemePreference(next);
             syncThemeUi();
           }});
         }}
@@ -943,33 +960,44 @@ pub(crate) fn render_docs_html_with_allowed_origins(
         syncThemeUi();
         syncCredentialsUi();
 
+        const renderFallback = () => {{
+          const container = document.getElementById("scalar-app");
+          if (!container) {{
+            return;
+          }}
+          container.replaceChildren();
+          const box = document.createElement("div");
+          box.className = "docs-fallback";
+          const heading = document.createElement("h2");
+          heading.textContent = "Interactive API docs failed to load";
+          const msg = document.createElement("p");
+          msg.textContent =
+            "Scalar API Reference script could not be loaded. You can still inspect the raw OpenAPI 3.1 JSON specification directly.";
+          const link = document.createElement("a");
+          link.className = "docs-btn";
+          link.href = config.specUrl;
+          link.textContent = "Open " + config.specUrl;
+          box.appendChild(heading);
+          box.appendChild(msg);
+          box.appendChild(link);
+          container.appendChild(box);
+        }};
+
         const resolvedTheme = resolveTheme(getThemePreference());
         if (window.Scalar && typeof window.Scalar.createApiReference === "function") {{
-          scalarInstance = window.Scalar.createApiReference(
-            "#scalar-app",
-            buildScalarConfig(resolvedTheme)
-          );
-          applyDocumentTheme(getThemePreference());
-          requestAnimationFrame(() => applyDocumentTheme(getThemePreference()));
-        }} else {{
-          const container = document.getElementById("scalar-app");
-          if (container) {{
-            const box = document.createElement("div");
-            box.className = "docs-fallback";
-            const heading = document.createElement("h2");
-            heading.textContent = "Interactive API docs failed to load";
-            const msg = document.createElement("p");
-            msg.textContent =
-              "Scalar API Reference script could not be loaded. You can still inspect the raw OpenAPI 3.1 JSON specification directly.";
-            const link = document.createElement("a");
-            link.className = "docs-btn";
-            link.href = config.specUrl;
-            link.textContent = "Open " + config.specUrl;
-            box.appendChild(heading);
-            box.appendChild(msg);
-            box.appendChild(link);
-            container.appendChild(box);
+          try {{
+            scalarInstance = window.Scalar.createApiReference(
+              "#scalar-app",
+              buildScalarConfig(resolvedTheme)
+            );
+            applyDocumentTheme(getThemePreference());
+            requestAnimationFrame(() => applyDocumentTheme(getThemePreference()));
+          }} catch {{
+            scalarInstance = null;
+            renderFallback();
           }}
+        }} else {{
+          renderFallback();
         }}
       }})();
     </script>
@@ -1015,6 +1043,10 @@ pub fn safe_json_for_script<T: Serialize>(value: &T) -> Result<String, OpenApiEr
         }
     }
     Ok(escaped)
+}
+
+fn resolve_subtitle(config: &OpenApiConfig) -> String {
+    config.subtitle.trim().to_owned()
 }
 
 fn normalize_nonce(nonce: Option<&str>) -> Option<String> {

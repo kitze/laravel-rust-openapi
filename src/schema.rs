@@ -3,6 +3,8 @@
 //! OpenAPI 3.1 aligns directly with JSON Schema 2020-12, so nullable fields are expressed via
 //! type arrays such as `{"type": ["string", "null"]}` (or `anyOf` for `$ref` schemas).
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value, json};
 
 /// Builds a `{"type": "string"}` schema.
@@ -113,9 +115,12 @@ where
         props.insert(name.into(), schema);
     }
 
+    let mut seen_required = HashSet::new();
     let req: Vec<Value> = required
         .into_iter()
-        .map(|name| Value::String(name.into()))
+        .map(Into::into)
+        .filter(|name: &String| seen_required.insert(name.clone()))
+        .map(Value::String)
         .collect();
 
     let mut obj = Map::new();
@@ -157,19 +162,35 @@ pub fn map(value_schema: Value) -> Value {
 #[must_use]
 pub fn nullable(mut schema: Value) -> Value {
     if let Value::Object(ref mut obj) = schema {
-        if let Some(Value::Array(any_of)) = obj.get("anyOf")
+        // Idempotent shortcut ONLY when the object is a bare `{"anyOf": [...]}` wrapper with no
+        // sibling validation keywords that could still reject `null`.
+        if obj.len() == 1
+            && let Some(Value::Array(any_of)) = obj.get("anyOf")
             && any_of.iter().any(|branch| {
-                branch
-                    .as_object()
-                    .is_some_and(|m| m.len() == 1 && m.get("type") == Some(&Value::String("null".to_owned())))
+                branch.as_object().is_some_and(|m| {
+                    m.len() == 1 && m.get("type") == Some(&Value::String("null".to_owned()))
+                })
             })
         {
             return schema;
         }
 
-        let has_restricting_keyword = ["enum", "const", "$ref", "anyOf", "oneOf", "allOf", "not"]
-            .iter()
-            .any(|key| obj.contains_key(*key));
+        let has_restricting_keyword = [
+            "enum",
+            "const",
+            "$ref",
+            "$dynamicRef",
+            "anyOf",
+            "oneOf",
+            "allOf",
+            "not",
+            "if",
+            "then",
+            "else",
+            "dependentSchemas",
+        ]
+        .iter()
+        .any(|key| obj.contains_key(*key));
 
         if !has_restricting_keyword && let Some(ty) = obj.get_mut("type") {
             match ty {
